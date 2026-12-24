@@ -1,0 +1,54 @@
+name: MonetLoader offline ARM64
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26d
+          add-to-path: true
+
+      - name: Inspect CMake options and Lua bins
+        run: |
+          echo "=== CMakeLists.txt options ==="
+          cat CMakeLists.txt || true
+          echo "=== lib/lua ==="
+          find lib/lua -maxdepth 4 -ls || true
+
+      - name: Configure CMake (arm64-v8a)
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_TOOLCHAIN_FILE=${{ steps.setup-ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-21 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release -j$(nproc)
+
+      - name: Package output
+        run: |
+          mkdir -p out/mods out/media/com.rockstargames.gtasa
+          find build -name "*.so" -exec cp -v {} out/mods/ \;
+          find lib/lua/bin -type f -name "*.so" -exec cp -v {} out/mods/ \; 2>/dev/null || true
+          [ -d dist ] && cp -rv dist/* out/media/com.rockstargames.gtasa/ || true
+          [ -d scripts ] && mkdir -p out/media/com.rockstargames.gtasa/monetloader && cp -rv scripts/* out/media/com.rockstargames.gtasa/monetloader/ || true
+          ls -R out
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MonetLoader-offline-arm64
+          path: out
