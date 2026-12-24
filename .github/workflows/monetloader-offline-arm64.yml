@@ -22,108 +22,67 @@ jobs:
           ndk-version: r26d
           add-to-path: true
 
-      - name: Patch cpp/main.cpp for ARM64 offline touch
+      - name: Patch cpp/main.cpp (delegate touch hook to AML)
         run: |
-          echo "=== cpp/CMakeLists.txt (SAMP_MODE) ==="
-          grep -nE "SAMP_MODE|NEW_INPUT_SYSTEM|option\(|add_definitions|target_compile_definitions" CMakeLists.txt cpp/CMakeLists.txt 2>/dev/null || true
-          echo "=== cpp/main.cpp lines 370-460 ==="
-          nl -ba cpp/main.cpp | sed -n '370,460p'
-
           python3 - <<'PY'
           from pathlib import Path
+          import re
 
           p = Path("cpp/main.cpp")
           s = p.read_text(encoding="utf-8")
 
-          # 1. Add inline touch hook + debug counters right after o_and_touchevent declaration
+          # 1. Add exported bridge functions right after o_and_touchevent declaration
           needle1 = "monethook::plt_hook<void(int, int, int, int)> o_and_touchevent;"
-          repl1 = """monethook::plt_hook<void(int, int, int, int)> o_and_touchevent;
-          monethook::hook<void(int, int, int, int)> o_and_touchevent_inline;
-          static bool g_use_inline_touch = false;
-          static int g_touch_log_count = 0;
-          static void h_and_touchevent_inline(int type, int num, int x, int y)
-          {
-            if (g_touch_log_count < 8) {
-              ++g_touch_log_count;
-              logger::log<logger::LV_SYSTEM, false>(nullptr,
-                  "[TOUCH-DBG] inline type={} num={} x={} y={} init={}",
-                  type, num, x, y, lua::script_manager::initialized());
-            }
-            if (lua::script_manager::initialized()) {
-              submit_touch(type == 4 ? touch_handler::touch_type::POP : type, num, x, y);
-            } else {
-              o_and_touchevent_inline(type, num, x, y);
-            }
-          }"""
+          repl1 = (
+              needle1 + "\n"
+              "static void (*g_orig_touch_fn)(int, int, int, int) = nullptr;\n"
+              "static int g_bridge_touch_logs = 0;\n"
+              'extern "C" __attribute__((visibility("default"))) void MonetSetOriginalTouch(void (*fn)(int, int, int, int)) {\n'
+              "  g_orig_touch_fn = fn;\n"
+              "}\n"
+              'extern "C" __attribute__((visibility("default"))) bool MonetSubmitTouch(int type, int num, int x, int y) {\n'
+              "  if (!lua::script_manager::initialized() || !g_orig_touch_fn) return false;\n"
+              "  if (g_bridge_touch_logs < 6) {\n"
+              "    ++g_bridge_touch_logs;\n"
+              '    logger::log<logger::LV_SYSTEM, false>(nullptr, "[TOUCH-DBG] queued type={} num={} x={} y={}", type, num, x, y);\n'
+              "  }\n"
+              "  submit_touch(type == 4 ? touch_handler::touch_type::POP : type, num, x, y);\n"
+              "  return true;\n"
+              "}"
+          )
           assert needle1 in s, "needle1 not found"
           s = s.replace(needle1, repl1, 1)
 
-          # 2. Log first 8 touches in PLT handler too
-          needle2 = """void h_and_touchevent(int type, int num, int x, int y)
-          {
-            if (lua::script_manager::initialized()) {"""
-          repl2 = """void h_and_touchevent(int type, int num, int x, int y)
-          {
-            if (g_touch_log_count < 8) {
-              ++g_touch_log_count;
-              logger::log<logger::LV_SYSTEM, false>(nullptr,
-                  "[TOUCH-DBG] plt type={} num={} x={} y={} init={}",
-                  type, num, x, y, lua::script_manager::initialized());
-            }
-            if (lua::script_manager::initialized()) {"""
-          assert needle2 in s, "needle2 not found"
-          s = s.replace(needle2, repl2, 1)
+          # 2. In process_touch(), forward unhandled touches to g_orig_touch_fn from AML
+          pat2 = re.compile(
+              r"if \(o_and_touchevent\.applied\(\)\)\s*"
+              r"o_and_touchevent\(i\.type, i\.num, i\.x, i\.y\);\s*"
+              r"else\s*"
+              r"\(\*reinterpret_cast<and_touchevent_t\*>\(lib_manager::got_and_touchevent\)\)\(i\.type, i\.num, i\.x, i\.y\);"
+          )
+          repl2 = (
+              "if (g_orig_touch_fn)\n"
+              "        g_orig_touch_fn(i.type, i.num, i.x, i.y);\n"
+              "      else if (o_and_touchevent.applied())\n"
+              "        o_and_touchevent(i.type, i.num, i.x, i.y);\n"
+              "      else if (lib_manager::got_and_touchevent)\n"
+              "        (*reinterpret_cast<and_touchevent_t*>(lib_manager::got_and_touchevent))(i.type, i.num, i.x, i.y);"
+          )
+          s, n2 = pat2.subn(repl2, s, count=1)
+          assert n2 == 1, f"pat2 matched {n2}"
 
-          # 3. Dispatch original touch via inline trampoline when active
-          needle3 = """      if (o_and_touchevent.applied())
-                  o_and_touchevent(i.type, i.num, i.x, i.y);
-                else
-                  (*reinterpret_cast<and_touchevent_t*>(lib_manager::got_and_touchevent))(i.type, i.num, i.x, i.y);"""
-          repl3 = """      if (g_use_inline_touch && o_and_touchevent_inline.applied())
-                  o_and_touchevent_inline(i.type, i.num, i.x, i.y);
-                else if (o_and_touchevent.applied())
-                  o_and_touchevent(i.type, i.num, i.x, i.y);
-                else if (lib_manager::got_and_touchevent)
-                  (*reinterpret_cast<and_touchevent_t*>(lib_manager::got_and_touchevent))(i.type, i.num, i.x, i.y);"""
-          assert needle3 in s, "needle3 not found"
-          s = s.replace(needle3, repl3, 1)
+          # 3. Disable MonetLoader's own AND_TouchEvent hook (AML v1.4 handles it safely)
+          s = s.replace("o_and_touchevent.apply();", "/* disabled: hooked by AML v1.3 bridge */")
 
-          # 4. Resolve direct symbol address before dlclose(handle)
-          needle4 = '  lib_manager::got_and_touchevent = scanner.sym("_Z14AND_TouchEventiiii");'
-          repl4 = '''  lib_manager::got_and_touchevent = scanner.sym("_Z14AND_TouchEventiiii");
-            auto and_touchevent_direct = reinterpret_cast<std::uintptr_t>(dlsym(handle, "_Z14AND_TouchEventiiii"));'''
+          # 4. Also log bridge readiness right after hook block
+          needle4 = "  o_opengl_cameraendupdate.apply();"
+          repl4 = (
+              needle4 + "\n"
+              '  logger::log<logger::LV_SYSTEM, false>(nullptr, "[TOUCH-DBG] AML bridge mode active (SAMP_MODE={})", SAMP_MODE);'
+          )
           assert needle4 in s, "needle4 not found"
           s = s.replace(needle4, repl4, 1)
 
-          # 5. Always apply inline hook on AND_TouchEvent (fallback to PLT) regardless of SAMP_MODE
-          needle5 = """#if SAMP_MODE == 0
-            o_and_touchevent = { lib_manager::got_and_touchevent, h_and_touchevent };
-            o_and_touchevent.apply();
-          #endif"""
-          repl5 = """  logger::log<logger::LV_SYSTEM, false>(nullptr,
-                "[TOUCH-DBG] SAMP_MODE={} got={} direct={}",
-                SAMP_MODE, (void*)lib_manager::got_and_touchevent, (void*)and_touchevent_direct);
-            if (and_touchevent_direct != 0) {
-              o_and_touchevent_inline = { and_touchevent_direct, h_and_touchevent_inline };
-              o_and_touchevent_inline.apply();
-              g_use_inline_touch = o_and_touchevent_inline.applied();
-              logger::log<logger::LV_SYSTEM, false>(nullptr, "[TOUCH-DBG] inline applied={}", g_use_inline_touch);
-            }
-            if (!g_use_inline_touch && lib_manager::got_and_touchevent != 0) {
-              o_and_touchevent = { lib_manager::got_and_touchevent, h_and_touchevent };
-              o_and_touchevent.apply();
-              logger::log<logger::LV_SYSTEM, false>(nullptr, "[TOUCH-DBG] plt applied={}", o_and_touchevent.applied());
-            }"""
-          assert needle5 in s, "needle5 not found"
-          s = s.replace(needle5, repl5, 1)
-
-          # 6. Guard any remaining o_and_touchevent.apply() (e.g. inside SAMP_MODE >= 1 else branch)
-          s = s.replace(
-              "    o_and_touchevent.apply();",
-              "    if (!g_use_inline_touch && !o_and_touchevent.applied()) o_and_touchevent.apply();"
-          )
-
-          # Fix indentation from triple-quoted YAML strip inside python block
           p.write_text(s, encoding="utf-8")
           print("PATCH OK")
           PY
@@ -141,7 +100,7 @@ jobs:
       - name: Build MonetLoader
         run: cmake --build build --config Release -j$(nproc)
 
-      - name: Build AML bridge (libmonetloader_aml.so)
+      - name: Build AML bridge v1.3 (libmonetloader_aml.so)
         run: |
           git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git _aml_sdk
           AMLMOD_H=$(find _aml_sdk -name "amlmod.h" | head -n 1)
@@ -160,7 +119,15 @@ jobs:
           #include <cstring>
           #include <string>
 
-          MYMOD(net.jc.monetloader_bridge, MonetLoaderBridge, 1.2, JC)
+          MYMOD(net.jc.monetloader_bridge, MonetLoaderBridge, 1.3, JC)
+
+          using and_touch_t = void (*)(int, int, int, int);
+          using set_orig_t = void (*)(and_touch_t);
+          using submit_touch_t = bool (*)(int, int, int, int);
+
+          static and_touch_t g_orig_and_touch = nullptr;
+          static submit_touch_t g_monet_submit_touch = nullptr;
+          static int g_aml_touch_logs = 0;
 
           static void write_log(const char* fmt, ...) {
               char buf[1024];
@@ -185,15 +152,26 @@ jobs:
               }
           }
 
+          static void My_AND_TouchEvent(int type, int num, int x, int y) {
+              if (g_aml_touch_logs < 6) {
+                  ++g_aml_touch_logs;
+                  write_log("[TOUCH-AML] type=%d num=%d x=%d y=%d", type, num, x, y);
+              }
+              if (g_monet_submit_touch && g_monet_submit_touch(type, num, x, y)) {
+                  return;
+              }
+              if (g_orig_and_touch) {
+                  g_orig_and_touch(type, num, x, y);
+              }
+          }
+
           static bool copy_file_atomic(const std::string& src, const std::string& dst) {
               struct stat st_src{};
-              if (stat(src.c_str(), &st_src) != 0 || st_src.st_size <= 0) {
-                  return false;
-              }
+              if (stat(src.c_str(), &st_src) != 0 || st_src.st_size <= 0) return false;
               struct stat st_dst{};
               if (stat(dst.c_str(), &st_dst) == 0 && st_dst.st_size == st_src.st_size) {
                   chmod(dst.c_str(), 0755);
-                  write_log("[SYNC] Already up to date: %s (%lld bytes)", dst.c_str(), (long long)st_dst.st_size);
+                  write_log("[SYNC] Up to date: %s (%lld bytes)", dst.c_str(), (long long)st_dst.st_size);
                   return true;
               }
               FILE* in = fopen(src.c_str(), "rb");
@@ -250,7 +228,7 @@ jobs:
           }
 
           extern "C" __attribute__((visibility("default"))) void OnModLoad() {
-              write_log("=== MonetLoaderBridge v1.2 OnModLoad ===");
+              write_log("=== MonetLoaderBridge v1.3 OnModLoad ===");
               Dl_info info{};
               std::string dir = ".";
               if (dladdr((void*)&OnModLoad, &info) && info.dli_fname) {
@@ -265,9 +243,28 @@ jobs:
               load_next_to_self(dir, "libluajit-5.1.so");
               void* hMonet = load_next_to_self(dir, "libmonetloader.so");
               if (!hMonet) return;
+
+              auto pSetOrig = reinterpret_cast<set_orig_t>(dlsym(hMonet, "MonetSetOriginalTouch"));
+              g_monet_submit_touch = reinterpret_cast<submit_touch_t>(dlsym(hMonet, "MonetSubmitTouch"));
+              write_log("Bridge fns: SetOrig=%p Submit=%p", (void*)pSetOrig, (void*)g_monet_submit_touch);
+
+              void* hGTASA = dlopen("libGTASA.so", RTLD_NOLOAD);
+              if (!hGTASA) hGTASA = dlopen("libGTASA.so", RTLD_LAZY);
+              void* pTouch = hGTASA ? dlsym(hGTASA, "_Z14AND_TouchEventiiii") : nullptr;
+              write_log("AND_TouchEvent addr: %p", pTouch);
+
+              if (pTouch && aml) {
+                  bool hooked = aml->Hook(pTouch, (void*)My_AND_TouchEvent, (void**)&g_orig_and_touch);
+                  write_log("aml->Hook(AND_TouchEvent) ok=%d orig=%p", hooked ? 1 : 0, (void*)g_orig_and_touch);
+                  if (pSetOrig && g_orig_and_touch) {
+                      pSetOrig(g_orig_and_touch);
+                      write_log("MonetSetOriginalTouch called OK");
+                  }
+              }
+
               void* pOnMod = dlsym(hMonet, "OnModLoad");
               if (pOnMod) ((void(*)())pOnMod)();
-              write_log("=== MonetLoaderBridge v1.2 END ===");
+              write_log("=== MonetLoaderBridge v1.3 END ===");
           }
           EOF
 
