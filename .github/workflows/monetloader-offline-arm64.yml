@@ -56,22 +56,22 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git _aml_sdk
           AMLMOD_H=$(find _aml_sdk -name "amlmod.h" | head -n 1)
-          echo "Found amlmod.h at: $AMLMOD_H"
           AML_INC=$(dirname "$(dirname "$AMLMOD_H")")
-          echo "AML_INC=$AML_INC"
-          grep -nE "MYMOD|OnModLoad|__GetModInfo|GetJNI" "$AMLMOD_H" | head -n 40 || true
 
           mkdir -p _aml_bridge
           cat <<'EOF' > _aml_bridge/main.cpp
           #include <mod/amlmod.h>
           #include <android/log.h>
           #include <dlfcn.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+          #include <cerrno>
           #include <cstdio>
           #include <cstdarg>
           #include <cstring>
           #include <string>
 
-          MYMOD(net.jc.monetloader_bridge, MonetLoaderBridge, 1.0, JC)
+          MYMOD(net.jc.monetloader_bridge, MonetLoaderBridge, 1.1, JC)
 
           static void write_log(const char* fmt, ...) {
               char buf[1024];
@@ -82,8 +82,8 @@ jobs:
               __android_log_print(ANDROID_LOG_INFO, "MonetBridge", "%s", buf);
 
               const char* paths[] = {
-                  "/storage/emulated/0/Android/media/com.rockstargames.gtasa/monetloader_aml.log",
                   "/storage/emulated/10/Android/media/com.rockstargames.gtasa/monetloader_aml.log",
+                  "/storage/emulated/0/Android/media/com.rockstargames.gtasa/monetloader_aml.log",
                   "/sdcard/Android/media/com.rockstargames.gtasa/monetloader_aml.log"
               };
               for (int i = 0; i < 3; ++i) {
@@ -93,6 +93,89 @@ jobs:
                       fclose(f);
                       break;
                   }
+              }
+          }
+
+          static bool copy_file_atomic(const std::string& src, const std::string& dst) {
+              struct stat st_src{};
+              if (stat(src.c_str(), &st_src) != 0 || st_src.st_size <= 0) {
+                  return false;
+              }
+              struct stat st_dst{};
+              if (stat(dst.c_str(), &st_dst) == 0 && st_dst.st_size == st_src.st_size) {
+                  chmod(dst.c_str(), 0755);
+                  write_log("[SYNC] Already up to date: %s (%lld bytes)", dst.c_str(), (long long)st_dst.st_size);
+                  return true;
+              }
+
+              FILE* in = fopen(src.c_str(), "rb");
+              if (!in) {
+                  write_log("[COPY FAIL] open src %s errno=%d", src.c_str(), errno);
+                  return false;
+              }
+              std::string tmp = dst + ".tmp";
+              FILE* out = fopen(tmp.c_str(), "wb");
+              if (!out) {
+                  fclose(in);
+                  write_log("[COPY FAIL] open dst %s errno=%d", tmp.c_str(), errno);
+                  return false;
+              }
+
+              char buf[65536];
+              size_t n = 0;
+              size_t total = 0;
+              bool ok = true;
+              while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+                  if (fwrite(buf, 1, n, out) != n) {
+                      ok = false;
+                      break;
+                  }
+                  total += n;
+              }
+              fclose(in);
+              if (fflush(out) != 0) ok = false;
+              fclose(out);
+
+              if (!ok || total != (size_t)st_src.st_size) {
+                  unlink(tmp.c_str());
+                  write_log("[COPY FAIL] short write %s (%zu/%lld)", src.c_str(), total, (long long)st_src.st_size);
+                  return false;
+              }
+              chmod(tmp.c_str(), 0755);
+              unlink(dst.c_str());
+              if (rename(tmp.c_str(), dst.c_str()) != 0) {
+                  unlink(tmp.c_str());
+                  write_log("[COPY FAIL] rename %s -> %s errno=%d", tmp.c_str(), dst.c_str(), errno);
+                  return false;
+              }
+              chmod(dst.c_str(), 0755);
+              write_log("[COPY OK] %s -> %s (%zu bytes)", src.c_str(), dst.c_str(), total);
+              return true;
+          }
+
+          static void ensure_in_exec_dir(const std::string& exec_dir, const char* name) {
+              std::string dst = exec_dir + "/" + name;
+              const char* src_dirs[] = {
+                  "/storage/emulated/10/Android/data/com.rockstargames.gtasa/mods",
+                  "/storage/emulated/10/Android/media/com.rockstargames.gtasa/monetloader_libs",
+                  "/storage/emulated/10/Android/media/com.rockstargames.gtasa/monetloader",
+                  "/storage/emulated/0/Android/data/com.rockstargames.gtasa/mods",
+                  "/storage/emulated/0/Android/media/com.rockstargames.gtasa/monetloader_libs",
+                  "/storage/emulated/0/Android/media/com.rockstargames.gtasa/monetloader",
+                  "/sdcard/Android/data/com.rockstargames.gtasa/mods",
+                  "/sdcard/Android/media/com.rockstargames.gtasa/monetloader_libs",
+                  "/sdcard/Android/media/com.rockstargames.gtasa/monetloader"
+              };
+              for (size_t i = 0; i < sizeof(src_dirs) / sizeof(src_dirs[0]); ++i) {
+                  std::string src = std::string(src_dirs[i]) + "/" + name;
+                  if (copy_file_atomic(src, dst)) return;
+              }
+              struct stat st_dst{};
+              if (stat(dst.c_str(), &st_dst) == 0) {
+                  chmod(dst.c_str(), 0755);
+                  write_log("[WARN] Source not found for %s, using existing dst (%lld bytes)", name, (long long)st_dst.st_size);
+              } else {
+                  write_log("[MISS] Could not find %s in any candidate folder", name);
               }
           }
 
@@ -114,7 +197,7 @@ jobs:
           }
 
           extern "C" __attribute__((visibility("default"))) void OnModLoad() {
-              write_log("=== MonetLoaderBridge OnModLoad ===");
+              write_log("=== MonetLoaderBridge v1.1 OnModLoad ===");
               Dl_info info{};
               std::string dir = ".";
               if (dladdr((void*)&OnModLoad, &info) && info.dli_fname) {
@@ -123,10 +206,14 @@ jobs:
                   auto slash = p.find_last_of('/');
                   if (slash != std::string::npos) dir = p.substr(0, slash);
               }
-              write_log("Mods dir: %s", dir.c_str());
+              write_log("Exec dir: %s", dir.c_str());
 
               uintptr_t pGame = aml ? aml->GetLib("libGTASA.so") : 0;
               write_log("libGTASA.so base: %p", (void*)pGame);
+
+              ensure_in_exec_dir(dir, "libc++_shared.so");
+              ensure_in_exec_dir(dir, "libluajit-5.1.so");
+              ensure_in_exec_dir(dir, "libmonetloader.so");
 
               load_next_to_self(dir, "libc++_shared.so");
               load_next_to_self(dir, "libluajit-5.1.so");
@@ -145,7 +232,7 @@ jobs:
                   ((void(*)())pOnMod)();
                   write_log("Returned from libmonetloader.so OnModLoad()");
               }
-              write_log("=== MonetLoaderBridge END ===");
+              write_log("=== MonetLoaderBridge v1.1 END ===");
           }
           EOF
 
@@ -156,7 +243,6 @@ jobs:
             -llog -ldl -static-libstdc++ \
             -o _aml_bridge/libmonetloader_aml.so
 
-          echo "=== Bridge symbols ==="
           nm -D --defined-only _aml_bridge/libmonetloader_aml.so | grep -E "__GetModInfo|OnModLoad"
 
       - name: Package output (arm64 only)
@@ -166,7 +252,6 @@ jobs:
           cp -v "$ML" out/mods/libmonetloader.so
           cp -v _aml_bridge/libmonetloader_aml.so out/mods/libmonetloader_aml.so
 
-          # Pick strictly AArch64 libluajit-5.1.so
           FOUND_LJ=""
           for f in $(find lib/lua -type f -name "libluajit-5.1.so"); do
             if readelf -h "$f" | grep -q "AArch64"; then
@@ -177,7 +262,6 @@ jobs:
           done
           echo "Picked LuaJIT ARM64: ${FOUND_LJ:-NONE}"
 
-          # Copy libc++_shared.so if libmonetloader.so needs it
           if readelf -d "$ML" | grep -q "libc++_shared.so"; then
             CPP_SHARED=$(find "${{ steps.setup-ndk.outputs.ndk-path }}" -path "*aarch64-linux-android*" -name "libc++_shared.so" | head -n 1)
             if [ -n "$CPP_SHARED" ]; then
@@ -187,11 +271,6 @@ jobs:
 
           if [ -d dist ]; then cp -rv dist/* out/media/com.rockstargames.gtasa/; fi
           if [ -d scripts ]; then mkdir -p out/media/com.rockstargames.gtasa/monetloader && cp -rv scripts/* out/media/com.rockstargames.gtasa/monetloader/; fi
-          echo "=== FINAL OUT/MODS ==="
-          for f in out/mods/*.so; do
-            echo "--- $f ($(stat -c%s "$f") bytes) ---"
-            readelf -h "$f" | grep -E "Class:|Machine:"
-          done
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
