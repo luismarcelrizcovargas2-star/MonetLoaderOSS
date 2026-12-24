@@ -4,35 +4,310 @@ on:
   workflow_dispatch:
 
 jobs:
-  diag:
+  build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-      - name: Collect touch and compat source
+      - name: Install Ninja and tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build binutils python3
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26d
+          add-to-path: true
+
+      - name: Patch cpp/main.cpp for ARM64 offline touch
         run: |
-          {
-            echo "=== CPP FILES ==="
-            find cpp -type f | sort
-            echo ""
-            echo "=== DIST FILES ==="
-            find dist -maxdepth 4 -type f 2>/dev/null | sort || true
-            echo ""
-            echo "=== GREP COMPAT & TOUCH ==="
-            grep -rnIE "invalid compat profile|loaded compat profile|use_samp_touch_workaround|AND_TouchEvent|NvEvent|TouchEvent|Touch|ImGui_Impl|AddMouse|MousePos|MouseDown|compat_profile|profile\.json|GTASA_2_1|2\.10|2\.1" cpp/ 2>/dev/null || true
-            echo ""
-            echo "=== MATCHED FILES CONTENT ==="
-            for f in $(grep -rlIE "invalid compat profile|use_samp_touch_workaround|AND_TouchEvent|NvEventInsertNewest" cpp/ 2>/dev/null | sort -u); do
-              echo ">>> FILE: $f <<<"
-              nl -ba "$f" | head -n 400
-              echo ""
-            done
-          } > diag_touch_compat.txt
-          ls -lh diag_touch_compat.txt
+          echo "=== cpp/CMakeLists.txt (SAMP_MODE) ==="
+          grep -nE "SAMP_MODE|NEW_INPUT_SYSTEM|option\(|add_definitions|target_compile_definitions" CMakeLists.txt cpp/CMakeLists.txt 2>/dev/null || true
+          echo "=== cpp/main.cpp lines 370-460 ==="
+          nl -ba cpp/main.cpp | sed -n '370,460p'
 
-      - name: Upload diagnostic
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("cpp/main.cpp")
+          s = p.read_text(encoding="utf-8")
+
+          # 1. Add inline touch hook + debug counters right after o_and_touchevent declaration
+          needle1 = "monethook::plt_hook<void(int, int, int, int)> o_and_touchevent;"
+          repl1 = """monethook::plt_hook<void(int, int, int, int)> o_and_touchevent;
+          monethook::hook<void(int, int, int, int)> o_and_touchevent_inline;
+          static bool g_use_inline_touch = false;
+          static int g_touch_log_count = 0;
+          static void h_and_touchevent_inline(int type, int num, int x, int y)
+          {
+            if (g_touch_log_count < 8) {
+              ++g_touch_log_count;
+              logger::log<logger::LV_SYSTEM, false>(nullptr,
+                  "[TOUCH-DBG] inline type={} num={} x={} y={} init={}",
+                  type, num, x, y, lua::script_manager::initialized());
+            }
+            if (lua::script_manager::initialized()) {
+              submit_touch(type == 4 ? touch_handler::touch_type::POP : type, num, x, y);
+            } else {
+              o_and_touchevent_inline(type, num, x, y);
+            }
+          }"""
+          assert needle1 in s, "needle1 not found"
+          s = s.replace(needle1, repl1, 1)
+
+          # 2. Log first 8 touches in PLT handler too
+          needle2 = """void h_and_touchevent(int type, int num, int x, int y)
+          {
+            if (lua::script_manager::initialized()) {"""
+          repl2 = """void h_and_touchevent(int type, int num, int x, int y)
+          {
+            if (g_touch_log_count < 8) {
+              ++g_touch_log_count;
+              logger::log<logger::LV_SYSTEM, false>(nullptr,
+                  "[TOUCH-DBG] plt type={} num={} x={} y={} init={}",
+                  type, num, x, y, lua::script_manager::initialized());
+            }
+            if (lua::script_manager::initialized()) {"""
+          assert needle2 in s, "needle2 not found"
+          s = s.replace(needle2, repl2, 1)
+
+          # 3. Dispatch original touch via inline trampoline when active
+          needle3 = """      if (o_and_touchevent.applied())
+                  o_and_touchevent(i.type, i.num, i.x, i.y);
+                else
+                  (*reinterpret_cast<and_touchevent_t*>(lib_manager::got_and_touchevent))(i.type, i.num, i.x, i.y);"""
+          repl3 = """      if (g_use_inline_touch && o_and_touchevent_inline.applied())
+                  o_and_touchevent_inline(i.type, i.num, i.x, i.y);
+                else if (o_and_touchevent.applied())
+                  o_and_touchevent(i.type, i.num, i.x, i.y);
+                else if (lib_manager::got_and_touchevent)
+                  (*reinterpret_cast<and_touchevent_t*>(lib_manager::got_and_touchevent))(i.type, i.num, i.x, i.y);"""
+          assert needle3 in s, "needle3 not found"
+          s = s.replace(needle3, repl3, 1)
+
+          # 4. Resolve direct symbol address before dlclose(handle)
+          needle4 = '  lib_manager::got_and_touchevent = scanner.sym("_Z14AND_TouchEventiiii");'
+          repl4 = '''  lib_manager::got_and_touchevent = scanner.sym("_Z14AND_TouchEventiiii");
+            auto and_touchevent_direct = reinterpret_cast<std::uintptr_t>(dlsym(handle, "_Z14AND_TouchEventiiii"));'''
+          assert needle4 in s, "needle4 not found"
+          s = s.replace(needle4, repl4, 1)
+
+          # 5. Always apply inline hook on AND_TouchEvent (fallback to PLT) regardless of SAMP_MODE
+          needle5 = """#if SAMP_MODE == 0
+            o_and_touchevent = { lib_manager::got_and_touchevent, h_and_touchevent };
+            o_and_touchevent.apply();
+          #endif"""
+          repl5 = """  logger::log<logger::LV_SYSTEM, false>(nullptr,
+                "[TOUCH-DBG] SAMP_MODE={} got={} direct={}",
+                SAMP_MODE, (void*)lib_manager::got_and_touchevent, (void*)and_touchevent_direct);
+            if (and_touchevent_direct != 0) {
+              o_and_touchevent_inline = { and_touchevent_direct, h_and_touchevent_inline };
+              o_and_touchevent_inline.apply();
+              g_use_inline_touch = o_and_touchevent_inline.applied();
+              logger::log<logger::LV_SYSTEM, false>(nullptr, "[TOUCH-DBG] inline applied={}", g_use_inline_touch);
+            }
+            if (!g_use_inline_touch && lib_manager::got_and_touchevent != 0) {
+              o_and_touchevent = { lib_manager::got_and_touchevent, h_and_touchevent };
+              o_and_touchevent.apply();
+              logger::log<logger::LV_SYSTEM, false>(nullptr, "[TOUCH-DBG] plt applied={}", o_and_touchevent.applied());
+            }"""
+          assert needle5 in s, "needle5 not found"
+          s = s.replace(needle5, repl5, 1)
+
+          # 6. Guard any remaining o_and_touchevent.apply() (e.g. inside SAMP_MODE >= 1 else branch)
+          s = s.replace(
+              "    o_and_touchevent.apply();",
+              "    if (!g_use_inline_touch && !o_and_touchevent.applied()) o_and_touchevent.apply();"
+          )
+
+          # Fix indentation from triple-quoted YAML strip inside python block
+          p.write_text(s, encoding="utf-8")
+          print("PATCH OK")
+          PY
+
+      - name: Configure CMake (arm64-v8a)
+        run: |
+          cmake -S . -B build \
+            -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=${{ steps.setup-ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-21 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build MonetLoader
+        run: cmake --build build --config Release -j$(nproc)
+
+      - name: Build AML bridge (libmonetloader_aml.so)
+        run: |
+          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git _aml_sdk
+          AMLMOD_H=$(find _aml_sdk -name "amlmod.h" | head -n 1)
+          AML_INC=$(dirname "$(dirname "$AMLMOD_H")")
+
+          mkdir -p _aml_bridge
+          cat <<'EOF' > _aml_bridge/main.cpp
+          #include <mod/amlmod.h>
+          #include <android/log.h>
+          #include <dlfcn.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+          #include <cerrno>
+          #include <cstdio>
+          #include <cstdarg>
+          #include <cstring>
+          #include <string>
+
+          MYMOD(net.jc.monetloader_bridge, MonetLoaderBridge, 1.2, JC)
+
+          static void write_log(const char* fmt, ...) {
+              char buf[1024];
+              va_list ap;
+              va_start(ap, fmt);
+              vsnprintf(buf, sizeof(buf), fmt, ap);
+              va_end(ap);
+              __android_log_print(ANDROID_LOG_INFO, "MonetBridge", "%s", buf);
+
+              const char* paths[] = {
+                  "/storage/emulated/10/Android/media/com.rockstargames.gtasa/monetloader_aml.log",
+                  "/storage/emulated/0/Android/media/com.rockstargames.gtasa/monetloader_aml.log",
+                  "/sdcard/Android/media/com.rockstargames.gtasa/monetloader_aml.log"
+              };
+              for (int i = 0; i < 3; ++i) {
+                  FILE* f = fopen(paths[i], "a");
+                  if (f) {
+                      fprintf(f, "%s\n", buf);
+                      fclose(f);
+                      break;
+                  }
+              }
+          }
+
+          static bool copy_file_atomic(const std::string& src, const std::string& dst) {
+              struct stat st_src{};
+              if (stat(src.c_str(), &st_src) != 0 || st_src.st_size <= 0) {
+                  return false;
+              }
+              struct stat st_dst{};
+              if (stat(dst.c_str(), &st_dst) == 0 && st_dst.st_size == st_src.st_size) {
+                  chmod(dst.c_str(), 0755);
+                  write_log("[SYNC] Already up to date: %s (%lld bytes)", dst.c_str(), (long long)st_dst.st_size);
+                  return true;
+              }
+              FILE* in = fopen(src.c_str(), "rb");
+              if (!in) return false;
+              std::string tmp = dst + ".tmp";
+              FILE* out = fopen(tmp.c_str(), "wb");
+              if (!out) { fclose(in); return false; }
+
+              char buf[65536];
+              size_t n = 0, total = 0;
+              bool ok = true;
+              while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+                  if (fwrite(buf, 1, n, out) != n) { ok = false; break; }
+                  total += n;
+              }
+              fclose(in);
+              if (fflush(out) != 0) ok = false;
+              fclose(out);
+              if (!ok || total != (size_t)st_src.st_size) { unlink(tmp.c_str()); return false; }
+              chmod(tmp.c_str(), 0755);
+              unlink(dst.c_str());
+              if (rename(tmp.c_str(), dst.c_str()) != 0) { unlink(tmp.c_str()); return false; }
+              chmod(dst.c_str(), 0755);
+              write_log("[COPY OK] %s -> %s (%zu bytes)", src.c_str(), dst.c_str(), total);
+              return true;
+          }
+
+          static void ensure_in_exec_dir(const std::string& exec_dir, const char* name) {
+              std::string dst = exec_dir + "/" + name;
+              const char* src_dirs[] = {
+                  "/storage/emulated/10/Android/media/com.rockstargames.gtasa/monetloader_libs",
+                  "/storage/emulated/10/Android/data/com.rockstargames.gtasa/mods",
+                  "/storage/emulated/10/Android/media/com.rockstargames.gtasa/monetloader",
+                  "/storage/emulated/0/Android/media/com.rockstargames.gtasa/monetloader_libs",
+                  "/storage/emulated/0/Android/data/com.rockstargames.gtasa/mods",
+                  "/storage/emulated/0/Android/media/com.rockstargames.gtasa/monetloader",
+                  "/sdcard/Android/media/com.rockstargames.gtasa/monetloader_libs",
+                  "/sdcard/Android/data/com.rockstargames.gtasa/mods",
+                  "/sdcard/Android/media/com.rockstargames.gtasa/monetloader"
+              };
+              for (size_t i = 0; i < sizeof(src_dirs) / sizeof(src_dirs[0]); ++i) {
+                  if (copy_file_atomic(std::string(src_dirs[i]) + "/" + name, dst)) return;
+              }
+              struct stat st_dst{};
+              if (stat(dst.c_str(), &st_dst) == 0) chmod(dst.c_str(), 0755);
+          }
+
+          static void* load_next_to_self(const std::string& dir, const char* name) {
+              std::string full = dir + "/" + name;
+              void* h = dlopen(full.c_str(), RTLD_NOW | RTLD_GLOBAL);
+              if (h) { write_log("[OK] dlopen(%s) -> %p", full.c_str(), h); return h; }
+              write_log("[FAIL] dlopen(%s): %s", full.c_str(), dlerror());
+              return nullptr;
+          }
+
+          extern "C" __attribute__((visibility("default"))) void OnModLoad() {
+              write_log("=== MonetLoaderBridge v1.2 OnModLoad ===");
+              Dl_info info{};
+              std::string dir = ".";
+              if (dladdr((void*)&OnModLoad, &info) && info.dli_fname) {
+                  std::string p(info.dli_fname);
+                  auto slash = p.find_last_of('/');
+                  if (slash != std::string::npos) dir = p.substr(0, slash);
+              }
+              ensure_in_exec_dir(dir, "libc++_shared.so");
+              ensure_in_exec_dir(dir, "libluajit-5.1.so");
+              ensure_in_exec_dir(dir, "libmonetloader.so");
+              load_next_to_self(dir, "libc++_shared.so");
+              load_next_to_self(dir, "libluajit-5.1.so");
+              void* hMonet = load_next_to_self(dir, "libmonetloader.so");
+              if (!hMonet) return;
+              void* pOnMod = dlsym(hMonet, "OnModLoad");
+              if (pOnMod) ((void(*)())pOnMod)();
+              write_log("=== MonetLoaderBridge v1.2 END ===");
+          }
+          EOF
+
+          CXX="${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang++"
+          "$CXX" -std=c++17 -O2 -shared -fPIC -fvisibility=default \
+            -I"$AML_INC" _aml_bridge/main.cpp -llog -ldl -static-libstdc++ \
+            -o _aml_bridge/libmonetloader_aml.so
+
+      - name: Package output (arm64 only)
+        run: |
+          mkdir -p out/mods out/media/com.rockstargames.gtasa/monetloader/compat
+          ML=$(find build -maxdepth 4 -type f -name "libmonetloader.so" | head -n 1)
+          cp -v "$ML" out/mods/libmonetloader.so
+          cp -v _aml_bridge/libmonetloader_aml.so out/mods/libmonetloader_aml.so
+          for f in $(find lib/lua -type f -name "libluajit-5.1.so"); do
+            if readelf -h "$f" | grep -q "AArch64"; then
+              cp -v "$f" out/mods/libluajit-5.1.so
+              break
+            fi
+          done
+          if readelf -d "$ML" | grep -q "libc++_shared.so"; then
+            CPP_SHARED=$(find "${{ steps.setup-ndk.outputs.ndk-path }}" -path "*aarch64-linux-android*" -name "libc++_shared.so" | head -n 1)
+            [ -n "$CPP_SHARED" ] && cp -v "$CPP_SHARED" out/mods/libc++_shared.so
+          fi
+          cat <<'JSON' > out/media/com.rockstargames.gtasa/monetloader/compat/profile.json
+          {
+            "gtasa_name": "libGTASA.so",
+            "profile_name": "GTA 2.10 ARM64 Offline",
+            "compat_scripts": [],
+            "samp_name": "",
+            "receiveignorerpc_pattern": "",
+            "cnetgame_ctor_pattern": "",
+            "rakclientinterface_netgame_offset": 0,
+            "use_samp_touch_workaround": false,
+            "nveventinsertnewest_offset": 0
+          }
+          JSON
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: diag-touch-compat
-          path: diag_touch_compat.txt
+          name: MonetLoader-offline-arm64
+          path: out
