@@ -1005,13 +1005,13 @@ void lua::script_manager::register_cleo_opcodes(script& s)
   sol::state& state = s.state;
 
   state["getCharPointer"] = [](int self) {
-    return reinterpret_cast<std::uintptr_t>(CPools::GetPedPool()->GetAtRef(self));
+    return reinterpret_cast<std::uintptr_t>(CPools::GetPedPool()->GetAtRef(self)) & 0x00FFFFFFFFFFFFFFULL;
   };
   state["getCarPointer"] = [](int self) {
-    return reinterpret_cast<std::uintptr_t>(CPools::GetVehiclePool()->GetAtRef(self));
+    return reinterpret_cast<std::uintptr_t>(CPools::GetVehiclePool()->GetAtRef(self)) & 0x00FFFFFFFFFFFFFFULL;
   };
   state["getObjectPointer"] = [](int self) {
-    return reinterpret_cast<std::uintptr_t>(CPools::GetObjectPool()->GetAtRef(self));
+    return reinterpret_cast<std::uintptr_t>(CPools::GetObjectPool()->GetAtRef(self)) & 0x00FFFFFFFFFFFFFFULL;
   };
 
   state["storeClosestEntities"] = [](int self) {
