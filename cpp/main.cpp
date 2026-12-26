@@ -162,9 +162,15 @@ void submit_touch(int type, int num, int x, int y)
 
 void process_touch()
 {
-  std::lock_guard<std::mutex> lock { g_touch_queue_lock };
+  std::deque<touch_info> local_queue;
+  {
+    std::lock_guard<std::mutex> lock { g_touch_queue_lock };
+    if (g_touch_queue.empty())
+      return;
+    local_queue.swap(g_touch_queue);
+  }
 
-  for (auto& i : g_touch_queue) {
+  for (auto& i : local_queue) {
     if (!on_touch(i.type, i.num, i.x, i.y)) {
       using and_touchevent_t = void (*)(int, int, int, int);
       if (o_and_touchevent.applied())
@@ -173,8 +179,6 @@ void process_touch()
         (*reinterpret_cast<and_touchevent_t*>(lib_manager::got_and_touchevent))(i.type, i.num, i.x, i.y);
     }
   }
-
-  g_touch_queue.clear();
 }
 
 // ------ Script Processing ------
@@ -187,8 +191,10 @@ void h_cgame_process()
   g_had_run_lua = false;
   process_touch();
   game::audiostream_sync::process();
+#if SAMP_MODE >= 1
   rakhook::process(); // Safe to call even before RakHook is initialized since it only checks queue which is filled after init
   game::netinfo::process();
+#endif
   o_cgame_process();
   if (!g_had_run_lua) { // Scripts are not processed in pause
     if (g_game_restarted) {
