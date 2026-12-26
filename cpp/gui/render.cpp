@@ -134,7 +134,7 @@ void render_text_with_color_tags(ImVec2 pos, float font_size, ImU32 default_col,
 
   ImVec2 cur = pos;
   ImU32 col = default_col;
-  while (*text_cur) {
+  while (text_cur < text_end && *text_cur) {
     if (text_cur[0] == '\n') {
       if (text_cur != text_begin) {
         render_outline_text(cur, font_size, col, outline, text_begin, text_cur);
@@ -244,11 +244,14 @@ void gui::render::end_frame()
 
 void gui::render::render()
 {
+  if (!g_render_context)
+    return;
   imgui_context_switch sw { g_render_context };
-  if (!ImGui::GetCurrentContext() || !ImGui::GetDrawData())
+  ImDrawData* draw_data = ImGui::GetDrawData();
+  if (!draw_data || draw_data->TotalVtxCount == 0)
     return;
 
-  imrw::render_draw_data(ImGui::GetDrawData());
+  imrw::render_draw_data(draw_data);
 }
 
 #define WATERMARK_TEXT "Powered by MonetLoader " PROJECT_VERSION "\nBuild Date: " __DATE__ "\nOfficial Telegram: t.me/MonetLoader"
@@ -257,6 +260,10 @@ void gui::render::render_overlay()
 {
   if (!g_overlay_context) {
     gui::render::init();
+  }
+  if (!game::IsPaused() && !g_keyboard_io) {
+    g_overlay_touch.end_frame();
+    return;
   }
   imgui_context_switch sw { g_overlay_context };
 
@@ -277,7 +284,10 @@ void gui::render::render_overlay()
   g_overlay_touch.end_frame();
 
   ImGui::Render();
-  imrw::render_draw_data(ImGui::GetDrawData());
+  ImDrawData* draw_data = ImGui::GetDrawData();
+  if (draw_data && draw_data->TotalVtxCount > 0) {
+    imrw::render_draw_data(draw_data);
+  }
 }
 
 void gui::render::deinit()
