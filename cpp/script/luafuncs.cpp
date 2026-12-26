@@ -165,7 +165,7 @@ void luafuncs::reg(sol::state& state)
     return bs->GetReadOffset();
   };
   state["raknetBitStreamGetDataPtr"] = [](RakNet::BitStream* bs) {
-    return reinterpret_cast<std::uintptr_t>(bs->GetData());
+    return reinterpret_cast<std::uintptr_t>(bs->GetData()) & 0x00FFFFFFFFFFFFFFULL;
   };
 
   state["raknetBitStreamDecodeString"] = [](RakNet::BitStream* bs, int size) {
@@ -340,7 +340,8 @@ void luafuncs::reg(sol::state& state)
 
   state["sampGetPlayerHealth"] = [](std::uint16_t playerid) {
     if (playerid == game::netinfo::local_player_id) {
-      return static_cast<int>(CPools::GetPedPool()->GetAtRef(opcodes::getPlayerChar(0))->m_fHealth);
+      auto* ped = CPools::GetPedPool()->GetAtRef(opcodes::getPlayerChar(0));
+      return ped ? static_cast<int>(ped->m_fHealth) : -1;
     }
 
     auto it = game::netinfo::remote_players.find(playerid);
@@ -353,7 +354,8 @@ void luafuncs::reg(sol::state& state)
 
   state["sampGetPlayerArmor"] = [](std::uint16_t playerid) {
     if (playerid == game::netinfo::local_player_id) {
-      return static_cast<int>(CPools::GetPedPool()->GetAtRef(opcodes::getPlayerChar(0))->m_fArmour);
+      auto* ped = CPools::GetPedPool()->GetAtRef(opcodes::getPlayerChar(0));
+      return ped ? static_cast<int>(ped->m_fArmour) : -1;
     }
 
     auto it = game::netinfo::remote_players.find(playerid);
@@ -523,7 +525,7 @@ void luafuncs::reg(sol::state& state)
   };
 
   state["sampSet3dTextString"] = [](std::uint16_t labelid, std::string_view text) {
-    bool exists = game::netinfo::texts_3d.size() && game::netinfo::texts_3d[labelid].active;
+    bool exists = labelid < game::netinfo::texts_3d.size() && game::netinfo::texts_3d[labelid].active;
     if (!exists) {
       return;
     }
@@ -535,7 +537,7 @@ void luafuncs::reg(sol::state& state)
 
   state["sampGet3dTextInfoById"] = [](std::uint16_t labelid) {
     using ReturnType = std::tuple<std::string, std::int32_t, float, float, float, float, bool, std::uint16_t, std::uint16_t>;
-    bool exists = game::netinfo::texts_3d.size() && game::netinfo::texts_3d[labelid].active;
+    bool exists = labelid < game::netinfo::texts_3d.size() && game::netinfo::texts_3d[labelid].active;
     if (!exists) {
       return ReturnType { "", 0, 0, 0, 0, 0, false, -1, -1 };
     }
@@ -968,7 +970,7 @@ void luafuncs::reg(sol::state& state)
     piece_type[1] = col_point.m_dataA.m_nPieceType;
     piece_type[2] = col_point.m_dataB.m_nPieceType;
     data["depth"] = col_point.m_fDepth;
-    data["entity"] = reinterpret_cast<std::uintptr_t>(entity);
+    data["entity"] = reinterpret_cast<std::uintptr_t>(entity) & 0x00FFFFFFFFFFFFFFULL;
     data["entityType"] = entity ? entity->m_nType : static_cast<int>(ENTITY_TYPE_NOTHING);
 #undef GET_OR_CREATE
     return std::tuple<bool, sol::object>(result, data);
