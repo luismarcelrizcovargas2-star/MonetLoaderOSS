@@ -332,6 +332,7 @@ void lua::script_manager::run_queued_actions()
 {
   auto actions = std::move(_queued_actions);
   _queued_actions.clear();
+
   for (auto& i : actions) {
     if (i.type == script_action::action_type::reload) {
       auto it = _scripts.find(i.id);
@@ -837,338 +838,18 @@ void lua::script_manager::register_memory_functions(script& s)
     if (allocation != nullptr) {
       s.allocations.insert(allocation);
     }
-    return reinterpret_cast<std::uintptr_t>(allocation);
-  };
-  state["freeMemory"] = [&s = s](std::uintptr_t memory) {
-    s.allocations.erase(reinterpret_cast<void*>(memory));
-    std::free(reinterpret_cast<void*>(memory));
-  };
-
-  state["getStructElement"] = [](std::uintptr_t base, std::uintptr_t offset, std::size_t size, std::optional<bool> unprotect) {
-    return memory::read(base + offset, size, unprotect);
-  };
-  state["getStructFloatElement"] = [](std::uintptr_t base, std::uintptr_t offset, std::optional<bool> unprotect) {
-    std::uint32_t i = memory::read(base + offset, sizeof(i), unprotect);
-    float f;
-    std::memcpy(&f, &i, sizeof(f));
-    return f;
-  };
-  state["setStructElement"] = [](std::uintptr_t base, std::uintptr_t offset, std::size_t size,
-                                             std::int32_t value, std::optional<bool> unprotect) {
-    memory::write(base + offset, size, value, unprotect);
-  };
-  state["setStructFloatElement"] = [](std::uintptr_t base, std::uintptr_t offset, float value, std::optional<bool> unprotect) {
-    std::int32_t i;
-    std::memcpy(&i, &value, sizeof(i));
-    memory::write(base + offset, sizeof(i), i, unprotect);
-  };
-}
-
-void lua::script_manager::register_opcode_extensions(script& s)
-{
-  sol::state& state = s.state;
-
-  // MoonLoader extensions
-  state["getAllChars"] = [](sol::this_state state) {
-    sol::table chars { state, sol::new_table { game::netinfo::find_streamed_ped_count() } };
-    int idx = 1;
-    auto* pool = CPools::GetPedPool();
-    for (int i = 0; i < pool->m_nSize; ++i) {
-      auto* obj = pool->GetAt(i);
-      if (obj) {
-        chars[idx] = pool->GetRef(obj);
-        ++idx;
-      }
-    }
-
-    return chars;
-  };
-
-  state["getAllVehicles"] = [](sol::this_state state) {
-    sol::table cars { state, sol::new_table { game::netinfo::find_streamed_car_count() } };
-    int idx = 1;
-    auto* pool = CPools::GetVehiclePool();
-    for (int i = 0; i < pool->m_nSize; ++i) {
-      auto* obj = pool->GetAt(i);
-      if (obj) {
-        cars[idx] = pool->GetRef(obj);
-        ++idx;
-      }
-    }
-
-    return cars;
-  };
-
-  state["getAllObjects"] = [](sol::this_state state) {
-    sol::table objs { state, sol::create };
-    int idx = 1;
-    auto* pool = CPools::GetObjectPool();
-    for (int i = 0; i < pool->m_nSize; ++i) {
-      auto* obj = pool->GetAt(i);
-      if (obj) {
-        objs[idx] = pool->GetRef(obj);
-        ++idx;
-      }
-    }
-
-    return objs;
-  };
-
-  state["setFreeGxtEntry"] = [](const char* ascii) {
-    std::string gxt_key = customgxt::find_free_gxt_key();
-    customgxt::add(gxt_key, ascii);
-    return gxt_key;
-  };
-  state["getFreeGxtKey"] = [](const char* ascii) {
-    return customgxt::find_free_gxt_key();
-  };
-
-  state["isGamePaused"] = []() {
-    return game::IsPaused();
-  };
-  state["isPauseMenuActive"] = []() {
-    return game::IsPaused();
-  };
-
-  state["isOpcodesAvailable"] = []() {
-    return true;
-  };
-  state["isCleoLoaded"] = []() {
-    return true;
-  };
-  state["isSampfuncsLoaded"] = []() {
-    return lib_manager::samp_base != 0;
-  };
-  state["isSampLoaded"] = []() {
-    return lib_manager::samp_base != 0;
-  };
-
-  state["getCharQuaternion"] = [](int self) {
-    CQuaternion quat;
-    quat.Set(*CPools::GetPedPool()->GetAtRef(self)->m_matrix);
-    return std::tuple<float, float, float, float>(quat.x, quat.y, quat.z, quat.w);
-  };
-  state["setCharQuaternion"] = [](int self, float x, float y, float z, float w) {
-    CQuaternion quat { x, y, z, w };
-    quat.Get(CPools::GetPedPool()->GetAtRef(self)->m_matrix);
-  };
-
-  state["convertMatrixToQuaternion"] = [](float rx, float ry, float rz, float fx, float fy, float fz, float ux, float uy, float uz) {
-    CMatrix mat {};
-    mat.right = CVector { rx, ry, rz };
-    mat.up = CVector { fx, fy, fz };
-    mat.at = CVector { ux, uy, uz };
-
-    CQuaternion quat;
-    quat.Set(mat);
-    return std::tuple<float, float, float, float>(quat.x, quat.y, quat.z, quat.w);
-  };
-  state["convertQuaternionToMatrix"] = [](float w, float x, float y, float z) {
-    CQuaternion quat { w, x, y, z };
-    CMatrix mat {};
-    quat.Get(&mat);
-
-    return std::tuple<float, float, float, float, float, float, float, float, float>(
-        mat.right.x, mat.right.y, mat.right.z,
-        mat.up.x, mat.up.y, mat.up.z,
-        mat.at.x, mat.at.y, mat.at.z);
-  };
-
-  state["lockPlayerControl"] = [](bool lock) {
-    CPad::GetPad(0)->DisablePlayerControls = lock;
-  };
-  state["isPlayerControlLocked"] = []() {
-    return CPad::GetPad(0)->DisablePlayerControls != 0;
-  };
-  state["setGameKeyState"] = [](int key, std::int16_t value) {
-    if (key == 0) { // analog left-right
-      CPad::GetPad(0)->NewState.LeftStickX = value;
-    }
-    if (key == 1) { // analog up-down
-      CPad::GetPad(0)->NewState.LeftStickY = value;
-    }
-  };
-
-  // MonetLoader extensions
-  state["isWidgetPressedEx"] = [](int widget_id, int frames) {
-    CVector2D out {};
-    bool result = CTouchInterface::IsTouched(widget_id, &out, frames);
-    if (!result) {
-      return std::tuple<bool, std::optional<float>, std::optional<float>>(result, std::nullopt, std::nullopt);
-    } else {
-      return std::tuple<bool, std::optional<float>, std::optional<float>>(result, out.x, out.y);
-    }
-  };
-}
-
-void lua::script_manager::register_cleo_opcodes(script& s)
-{
-  sol::state& state = s.state;
-
-  state["getCharPointer"] = [](int self) {
-    return reinterpret_cast<std::uintptr_t>(CPools::GetPedPool()->GetAtRef(self)) & 0x00FFFFFFFFFFFFFFULL;
-  };
-  state["getCarPointer"] = [](int self) {
-    return reinterpret_cast<std::uintptr_t>(CPools::GetVehiclePool()->GetAtRef(self)) & 0x00FFFFFFFFFFFFFFULL;
-  };
-  state["getObjectPointer"] = [](int self) {
-    return reinterpret_cast<std::uintptr_t>(CPools::GetObjectPool()->GetAtRef(self)) & 0x00FFFFFFFFFFFFFFULL;
-  };
-
-  state["storeClosestEntities"] = [](int self) {
-    CVehicle* vehicle = nullptr;
-    CPed* ped = nullptr;
-    CPed* our_ped = CPools::GetPedPool()->GetAtRef(self);
-    if (our_ped) {
-      CPedIntelligence* intel = our_ped->m_pIntelligence;
-      if (intel) {
-        for (auto* entity : intel->m_vehicleScanner.m_apEntities) {
-          vehicle = reinterpret_cast<CVehicle*>(entity);
-          if (vehicle && !vehicle->m_nVehicleFlags.bFadeOut) {
-            break;
-          }
-          vehicle = nullptr;
-        }
-
-        for (auto* entity : intel->m_pedScanner.m_apEntities) {
-          ped = reinterpret_cast<CPed*>(entity);
-          if (ped && ped != our_ped && !ped->m_nPedFlags.bFadeOut) {
-            break;
-          }
-          ped = nullptr;
-        }
-      }
-    }
-
-    return std::tuple<std::optional<int>, std::optional<int>>(
-        vehicle ? std::make_optional(CPools::GetVehiclePool()->GetRef(vehicle)) : std::nullopt,
-        ped ? std::make_optional(CPools::GetPedPool()->GetRef(ped)) : std::nullopt);
-  };
-
-  state["getTargetBlipCoordinates"] = []() {
-    std::int32_t ref = MobileMenu::Get()->waypoint_blip;
-    tRadarTrace* trace = &CRadar::GetRadarTraces()[ref & 0xFFFF];
-    if (ref == 0 || !trace->m_nBlipDisplay) {
-      return std::tuple<bool,
-          std::optional<float>,
-          std::optional<float>,
-          std::optional<float>>(
-          false,
-          std::nullopt,
-          std::nullopt,
-          std::nullopt);
-    }
-
-    return std::tuple<bool,
-        std::optional<float>,
-        std::optional<float>,
-        std::optional<float>>(
-        true,
-        trace->m_vecPos.x,
-        trace->m_vecPos.y,
-        opcodes::getGroundZFor3dCoord(trace->m_vecPos.x, trace->m_vecPos.y, 9999.f));
-  };
-
-  state["getCarNumberOfGears"] = [](int self) {
-    return CPools::GetVehiclePool()->GetAtRef(self)->m_pHandlingData->m_transmissionData.m_nNumberOfGears;
-  };
-  state["getCarCurrentGear"] = [](int self) {
-    return CPools::GetVehiclePool()->GetAtRef(self)->m_nCurrentGear;
-  };
-  state["isCarSirenOn"] = [](int self) {
-    return static_cast<bool>(CPools::GetVehiclePool()->GetAtRef(self)->m_nVehicleFlags.bSirenOrAlarm);
-  };
-  state["isCarEngineOn"] = [](int self) {
-    return static_cast<bool>(CPools::GetVehiclePool()->GetAtRef(self)->m_nVehicleFlags.bEngineOn);
-  };
-  state["switchCarEngine"] = [](int self, bool state) {
-    CPools::GetVehiclePool()->GetAtRef(self)->m_nVehicleFlags.bEngineOn = state;
-  };
-
-  state["printStyledString"] = [](const char* text, std::uint32_t time, std::uint16_t style) {
-    if (std::strlen(text) > 256) {
-      return;
-    }
-    game::AsciiToGxtChar(text, CMessages::GetBuffer());
-    CMessages::AddBigMessage(CMessages::GetBuffer(), time, style);
-  };
-  state["printString"] = [](const char* text, std::uint32_t time) {
-    if (std::strlen(text) > 256) {
-      return;
-    }
-    game::AsciiToGxtChar(text, CMessages::GetBuffer());
-    CMessages::AddMessage(nullptr, CMessages::GetBuffer(), time, 0, false);
-  };
-  state["printStringNow"] = [](const char* text, std::uint32_t time) {
-    if (std::strlen(text) > 256) {
-      return;
-    }
-    game::AsciiToGxtChar(text, CMessages::GetBuffer());
-    CMessages::AddMessageJumpQ(nullptr, CMessages::GetBuffer(), time, 0, false);
-  };
-
-  state["getCharPlayerIsTargeting"] = [](int self) {
-    int char_ref = opcodes::getPlayerChar(self);
-    auto* player_ped = static_cast<CPlayerPed*>(CPools::GetPedPool()->GetAtRef(char_ref));
-    CEntity* target = nullptr;
-    if (player_ped) {
-      target = player_ped->m_pTargetedObject;
-      if (!target) {
-        target = player_ped->m_pPlayerTargettedPed;
-      }
-    }
-
-    if (target && target->m_nType == ENTITY_TYPE_PED) {
-      return std::tuple<bool, std::optional<int>>(
-          true,
-          CPools::GetPedPool()->GetRef(static_cast<CPed*>(target)));
-    } else {
-      return std::tuple<bool, std::optional<int>>(
-          false,
-          std::nullopt);
-    }
-  };
-
-  state["findAllRandomCharsInSphere"] = [&s = s](float x, float y, float z, float radius, bool find_next, bool skip_dead) {
-    CVector center { x, y, z };
-    auto* pool = CPools::GetPedPool();
-    int last_found = s.last_ped;
-    if (!find_next) {
-      last_found = 0;
-    }
-
-    for (int i = last_found; i < pool->m_nSize; ++i) {
-      CPed* ped = pool->GetAt(i);
-      if (ped) {
-        if (skip_dead && (ped->m_nPedFlags.bFadeOut || ped->m_nPedState == PEDSTATE_DEAD || ped->m_nPedState == PEDSTATE_DIE)) {
-          continue;
-        }
-
-        if (radius >= 1000.f || center.DistanceSquared(ped->GetPosition()) <= radius * radius) {
-          s.last_ped = last_found + 1;
-          return std::tuple<bool, std::optional<int>>(
-              true,
-              pool->GetRef(ped));
-        }
-      }
-    }
-
-    return std::tuple<bool, std::optional<int>>(
-        false,
-        std::nullopt);
-state["allocateMemory"] = [&s = s](std::size_t size) {
-    void* allocation = std::malloc(size);
-    if (allocation != nullptr) {
-      s.allocations.insert(allocation);
-    }
     return reinterpret_cast<std::uintptr_t>(allocation) & 0x00FFFFFFFFFFFFFFULL;
   };
   state["freeMemory"] = [&s = s](std::uintptr_t memory) {
-    std::uintptr_t target = memory & 0x00FFFFFFFFFFFFFFULL;
+    if (memory == 0) {
+      return;
+    }
+    const std::uintptr_t target = memory & 0x00FFFFFFFFFFFFFFULL;
     for (auto it = s.allocations.begin(); it != s.allocations.end(); ++it) {
       if ((reinterpret_cast<std::uintptr_t>(*it) & 0x00FFFFFFFFFFFFFFULL) == target) {
-        std::free(*it);
+        void* orig = *it;
         s.allocations.erase(it);
+        std::free(orig);
         return;
       }
     }
@@ -1274,7 +955,7 @@ void lua::script_manager::register_opcode_extensions(script& s)
   };
 
   state["getCharQuaternion"] = [](int self) {
-    auto* ped = CPools::GetPedPool()->GetAtRef(self);
+    CPed* ped = CPools::GetPedPool()->GetAtRef(self);
     if (!ped || !ped->m_matrix) {
       return std::tuple<float, float, float, float>(0.f, 0.f, 0.f, 1.f);
     }
@@ -1283,7 +964,7 @@ void lua::script_manager::register_opcode_extensions(script& s)
     return std::tuple<float, float, float, float>(quat.x, quat.y, quat.z, quat.w);
   };
   state["setCharQuaternion"] = [](int self, float x, float y, float z, float w) {
-    auto* ped = CPools::GetPedPool()->GetAtRef(self);
+    CPed* ped = CPools::GetPedPool()->GetAtRef(self);
     if (!ped || !ped->m_matrix) {
       return;
     }
@@ -1408,32 +1089,33 @@ void lua::script_manager::register_cleo_opcodes(script& s)
   };
 
   state["getCarNumberOfGears"] = [](int self) {
-    auto* veh = CPools::GetVehiclePool()->GetAtRef(self);
+    CVehicle* veh = CPools::GetVehiclePool()->GetAtRef(self);
     if (!veh || !veh->m_pHandlingData) {
-      return decltype(veh->m_pHandlingData->m_transmissionData.m_nNumberOfGears){0};
+      return decltype(veh->m_pHandlingData->m_transmissionData.m_nNumberOfGears) { 0 };
     }
     return veh->m_pHandlingData->m_transmissionData.m_nNumberOfGears;
   };
   state["getCarCurrentGear"] = [](int self) {
-    auto* veh = CPools::GetVehiclePool()->GetAtRef(self);
+    CVehicle* veh = CPools::GetVehiclePool()->GetAtRef(self);
     if (!veh) {
-      return decltype(veh->m_nCurrentGear){0};
+      return decltype(veh->m_nCurrentGear) { 0 };
     }
     return veh->m_nCurrentGear;
   };
   state["isCarSirenOn"] = [](int self) {
-    auto* veh = CPools::GetVehiclePool()->GetAtRef(self);
+    CVehicle* veh = CPools::GetVehiclePool()->GetAtRef(self);
     return veh ? static_cast<bool>(veh->m_nVehicleFlags.bSirenOrAlarm) : false;
   };
   state["isCarEngineOn"] = [](int self) {
-    auto* veh = CPools::GetVehiclePool()->GetAtRef(self);
+    CVehicle* veh = CPools::GetVehiclePool()->GetAtRef(self);
     return veh ? static_cast<bool>(veh->m_nVehicleFlags.bEngineOn) : false;
   };
-  state["switchCarEngine"] = [](int self, bool state) {
-    auto* veh = CPools::GetVehiclePool()->GetAtRef(self);
-    if (veh) {
-      veh->m_nVehicleFlags.bEngineOn = state;
+  state["switchCarEngine"] = [](int self, bool eng_state) {
+    CVehicle* veh = CPools::GetVehiclePool()->GetAtRef(self);
+    if (!veh) {
+      return;
     }
+    veh->m_nVehicleFlags.bEngineOn = eng_state;
   };
 
   state["printStyledString"] = [](const char* text, std::uint32_t time, std::uint16_t style) {
