@@ -7,6 +7,9 @@
 namespace {
 void protect_memory(void* dest, std::size_t size, int prot)
 {
+  if (!dest || size == 0) {
+    return;
+  }
   static std::size_t page_size = sysconf(_SC_PAGE_SIZE);
   static auto page_size_mask = ~static_cast<uintptr_t>(page_size - 1);
 
@@ -31,7 +34,7 @@ std::uint8_t char_to_hex(const char c)
 
 void lua::memory::write(std::uintptr_t address, std::size_t size, std::int32_t value, std::optional<bool> unprotect)
 {
-  if (size < 1 || size > 4) {
+  if (address < 0x10000 || size < 1 || size > 4) {
     return;
   }
   if (unprotect.has_value() && *unprotect) {
@@ -43,7 +46,7 @@ void lua::memory::write(std::uintptr_t address, std::size_t size, std::int32_t v
 
 std::int32_t lua::memory::read(std::uintptr_t address, std::size_t size, std::optional<bool> unprotect)
 {
-  if (size < 1 || size > 4) {
+  if (address < 0x10000 || size < 1 || size > 4) {
     return 0;
   }
   if (unprotect.has_value() && *unprotect) {
@@ -57,6 +60,9 @@ std::int32_t lua::memory::read(std::uintptr_t address, std::size_t size, std::op
 
 void lua::memory::write64(std::uintptr_t address, double value, bool unsign, std::optional<bool> unprotect)
 {
+  if (address < 0x10000) {
+    return;
+  }
   if (unprotect.has_value() && *unprotect) {
     protect_memory(reinterpret_cast<void*>(address), sizeof(std::int64_t), PROT_READ | PROT_WRITE | PROT_EXEC);
   }
@@ -72,6 +78,9 @@ void lua::memory::write64(std::uintptr_t address, double value, bool unsign, std
 
 double lua::memory::read64(std::uintptr_t address, bool unsign, std::optional<bool> unprotect)
 {
+  if (address < 0x10000) {
+    return 0.0;
+  }
   if (unprotect.has_value() && *unprotect) {
     protect_memory(reinterpret_cast<void*>(address), sizeof(std::int64_t), PROT_READ | PROT_WRITE | PROT_EXEC);
   }
@@ -89,11 +98,17 @@ double lua::memory::read64(std::uintptr_t address, bool unsign, std::optional<bo
 
 void lua::memory::unprotect(std::uintptr_t address, std::size_t size)
 {
+  if (address < 0x10000) {
+    return;
+  }
   protect_memory(reinterpret_cast<void*>(address), size, PROT_READ | PROT_WRITE | PROT_EXEC);
 }
 
 void lua::memory::copy(std::uintptr_t dst, std::uintptr_t src, std::size_t size, std::optional<bool> unprotect)
 {
+  if (dst < 0x10000 || src < 0x10000 || size == 0) {
+    return;
+  }
   if (unprotect.has_value() && *unprotect) {
     protect_memory(reinterpret_cast<void*>(dst), size, PROT_READ | PROT_WRITE | PROT_EXEC);
   }
@@ -102,11 +117,17 @@ void lua::memory::copy(std::uintptr_t dst, std::uintptr_t src, std::size_t size,
 
 bool lua::memory::compare(std::uintptr_t a, std::uintptr_t b, std::size_t size)
 {
+  if (a < 0x10000 || b < 0x10000) {
+    return false;
+  }
   return !std::memcmp(reinterpret_cast<void*>(a), reinterpret_cast<void*>(b), size);
 }
 
 void lua::memory::fill(std::uintptr_t address, int value, std::size_t size, std::optional<bool> unprotect)
 {
+  if (address < 0x10000 || size == 0) {
+    return;
+  }
   if (unprotect.has_value() && *unprotect) {
     protect_memory(reinterpret_cast<void*>(address), size, PROT_READ | PROT_WRITE | PROT_EXEC);
   }
@@ -116,6 +137,9 @@ void lua::memory::fill(std::uintptr_t address, int value, std::size_t size, std:
 
 void lua::memory::write_hex(const char* hex, std::uintptr_t address, std::size_t size, std::optional<bool> unprotect)
 {
+  if (address < 0x10000 || !hex || size == 0) {
+    return;
+  }
   if (unprotect.has_value() && *unprotect) {
     protect_memory(reinterpret_cast<void*>(address), size, PROT_READ | PROT_WRITE | PROT_EXEC);
   }
@@ -246,9 +270,14 @@ sol::table lua::memory::reg(sol::this_state st)
     return f;
   };
   m["getdouble"] = [](std::uintptr_t address, std::optional<bool> unprotect) {
-    std::uint64_t i = memory::read(address, sizeof(i), unprotect);
+    if (address < 0x10000) {
+      return 0.0;
+    }
+    if (unprotect.has_value() && *unprotect) {
+      memory::unprotect(address, sizeof(double));
+    }
     double d;
-    std::memcpy(&d, &i, sizeof(d));
+    std::memcpy(&d, reinterpret_cast<void*>(address), sizeof(d));
     return d;
   };
 
@@ -281,18 +310,24 @@ sol::table lua::memory::reg(sol::this_state st)
     return memory::compare(a, b, size);
   };
   m["tostring"] = [](std::uintptr_t address, std::optional<std::size_t> size, std::optional<bool> unprotect) {
+    if (address < 0x10000) {
+      return std::string {};
+    }
     auto* ptr = reinterpret_cast<const char*>(address);
     std::string s { ptr, size.has_value() ? *size : std::strlen(ptr) };
     return s;
   };
   m["tohex"] = [](std::uintptr_t address, std::size_t size, std::optional<bool> unprotect) {
+    if (address < 0x10000) {
+      return std::string {};
+    }
     return strutils::hex_string(reinterpret_cast<void*>(address), size);
   };
   m["fill"] = [](std::uintptr_t address, int value, std::size_t size, std::optional<bool> unprotect) {
     memory::fill(address, value, size, unprotect);
   };
   m["strptr"] = [](const char* str) {
-    return reinterpret_cast<std::uintptr_t>(str);
+    return reinterpret_cast<std::uintptr_t>(str) & 0x00FFFFFFFFFFFFFFULL;
   };
 
   m["hex2bin"] = sol::overload(
