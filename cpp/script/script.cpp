@@ -52,6 +52,14 @@ lua::script::script(std::size_t id, std::filesystem::path path)
   info.filename = path.filename();
   info.name = info.filename;
   state.open_libraries();
+  sol::object jit_obj = state["jit"];
+  if (jit_obj.valid() && jit_obj.get_type() == sol::type::table) {
+    sol::object off_obj = jit_obj.as<sol::table>()["off"];
+    if (off_obj.valid() && off_obj.get_type() == sol::type::function) {
+      sol::protected_function jit_off = off_obj;
+      jit_off();
+    }
+  }
 }
 
 lua::script::~script()
